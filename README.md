@@ -52,7 +52,7 @@ flowchart LR
 | `server` | axum handlers, auth, pagination, JSON errors; all DB calls via `spawn_blocking` |
 
 Design notes: database work never runs on async worker threads; a run started from the API keeps going if the
-client disconnects; runs left `running` by a crash are closed at the next server start. See
+client disconnects; runs left `running` by a crash are closed when the next CLI process claims the database. See
 [ARCHITECTURE_REVIEW.md](ARCHITECTURE_REVIEW.md) for the review behind these decisions and what was left out on purpose.
 
 ### Anomaly detection
@@ -118,3 +118,19 @@ All errors have the shape `{"error": "message", "code": "bad_request"}`.
 ## License
 
 MIT
+
+## Recovery and replay
+
+Use Rust 1.89 or newer for file locking. The CLI holds an exclusive OS lock on
+`<database>.pulse.lock` for ingest, serve and run. A second process exits before
+opening SQLite. While serving, trigger ingestion through POST /api/ingest.
+After a crash the OS releases the lock. Leave the sidecar in place. Use one
+local database path, avoid hard-link aliases and use the CLI for all writers.
+Direct library users must coordinate ownership themselves.
+
+Run `cargo test --locked --test csv_pipeline csv_replay_benchmark -- --ignored --nocapture`
+to time 20 replays after an initial load into temporary file-backed SQLite.
+Each replay checks the 2,027 input rows, eight rejections and stable reading count.
+A Windows debug run measured 106.22 ms median and 148.55 ms p95 per replay
+(19,083 input rows/s at the median). This measures repeated local CSV loads,
+including aggregate refresh, with no network requests.

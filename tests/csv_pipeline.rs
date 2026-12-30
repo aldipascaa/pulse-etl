@@ -87,3 +87,43 @@ async fn missing_file_records_failed_run() {
     assert!(run.message.unwrap().contains("extract failed"));
     assert_eq!(db.runs(5).unwrap().len(), 1);
 }
+
+#[test]
+fn cli_rejects_a_second_writer_before_touching_the_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let lock = std::fs::File::create(dir.path().join("test.db.pulse.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pulse-etl"));
+    cmd.arg("--db").arg(&path).arg("ingest").arg("--csv").arg(sample());
+    let blocked = cmd.output().unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("cannot lock"));
+    assert!(!path.exists());
+    drop(lock);
+    assert!(cmd.output().unwrap().status.success());
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.runs(10).unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "local throughput measurement"]
+async fn csv_replay_benchmark() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("bench.db")).unwrap();
+    let p = csv_pipeline(&db, sample());
+    assert_eq!(p.run().await.unwrap().rows_out, 2019);
+    let initial = db.count_readings().unwrap();
+    let mut times = Vec::new();
+    for _ in 0..20 {
+        let start = std::time::Instant::now();
+        let run = p.run().await.unwrap();
+        times.push(start.elapsed().as_secs_f64());
+        assert_eq!((run.rows_in, run.rows_out, run.rows_rejected), (2027, 2019, 8));
+        assert_eq!(db.count_readings().unwrap(), initial);
+    }
+    times.sort_by(f64::total_cmp);
+    let median = (times[9] + times[10]) / 2.0;
+    println!("20 replays p50={:.2} ms p95={:.2} ms input rows/s={:.0}",
+        median * 1000.0, times[18] * 1000.0, 2027.0 / median);
+}

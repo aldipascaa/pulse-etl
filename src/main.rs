@@ -36,7 +36,11 @@ fn city_list(s: &str) -> Result<CityList, String> {
 }
 
 #[derive(Parser)]
-#[command(name = "pulse-etl", version, about = "ETL pipeline + analytics dashboard (Open-Meteo / CSV -> SQLite)")]
+#[command(
+    name = "pulse-etl",
+    version,
+    about = "ETL pipeline + analytics dashboard (Open-Meteo / CSV -> SQLite)"
+)]
 struct Cli {
     /// SQLite database file.
     #[arg(long, global = true, default_value = "pulse.db", env = "PULSE_DB")]
@@ -111,9 +115,16 @@ fn build_pipeline(src: &SourceArgs, db: &Db) -> Result<Arc<Pipeline>> {
             })
         }
     };
-    let anomaly =
-        AnomalyConfig { z_threshold: src.z_threshold, window_days: src.anomaly_window, min_baseline: src.min_baseline };
-    Ok(Arc::new(Pipeline::new(source, Arc::new(db.clone()), anomaly)))
+    let anomaly = AnomalyConfig {
+        z_threshold: src.z_threshold,
+        window_days: src.anomaly_window,
+        min_baseline: src.min_baseline,
+    };
+    Ok(Arc::new(Pipeline::new(
+        source,
+        Arc::new(db.clone()),
+        anomaly,
+    )))
 }
 
 /// Resolves on Ctrl-C (all platforms) or SIGTERM (unix).
@@ -142,19 +153,21 @@ async fn shutdown_signal() {
 }
 
 /// Bind, optionally start the scheduler, serve until a shutdown signal, then drain.
-async fn serve(db: Db, pipeline: Arc<Pipeline>, args: &ServeArgs, schedule: Option<Duration>) -> Result<()> {
-    let listener =
-        tokio::net::TcpListener::bind(&args.addr).await.with_context(|| format!("binding {}", args.addr))?;
+async fn serve(
+    db: Db,
+    pipeline: Arc<Pipeline>,
+    args: &ServeArgs,
+    schedule: Option<Duration>,
+) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(&args.addr)
+        .await
+        .with_context(|| format!("binding {}", args.addr))?;
     let local = listener.local_addr()?;
     let token = args.api_token.clone().filter(|t| !t.is_empty());
     if token.is_none() && !local.ip().is_loopback() {
-        tracing::warn!("listening on {local} without PULSE_API_TOKEN: POST /api/ingest is open to the network");
-    }
-
-    // Anything still 'running' belongs to a process that died; close those rows.
-    let stale = db.blocking(|d| d.fail_stale_runs()).await?;
-    if stale > 0 {
-        tracing::warn!("marked {stale} interrupted run(s) as failed");
+        tracing::warn!(
+            "listening on {local} without PULSE_API_TOKEN: POST /api/ingest is open to the network"
+        );
     }
 
     let runner = Runner::new(pipeline);
@@ -168,12 +181,15 @@ async fn serve(db: Db, pipeline: Arc<Pipeline>, args: &ServeArgs, schedule: Opti
             cancel.cancel();
         });
     }
-    let scheduler = schedule.map(|every| tokio::spawn(run_scheduler(runner, every, cancel.clone())));
+    let scheduler =
+        schedule.map(|every| tokio::spawn(run_scheduler(runner, every, cancel.clone())));
 
     println!("PulseETL dashboard: http://{local}");
     let served = {
         let cancel = cancel.clone();
-        axum::serve(listener, router(state)).with_graceful_shutdown(async move { cancel.cancelled().await }).await
+        axum::serve(listener, router(state))
+            .with_graceful_shutdown(async move { cancel.cancelled().await })
+            .await
     };
     cancel.cancel(); // also stops the scheduler if the server died on its own
     if let Some(handle) = scheduler {
@@ -184,13 +200,59 @@ async fn serve(db: Db, pipeline: Arc<Pipeline>, args: &ServeArgs, schedule: Opti
     served.context("server error")
 }
 
+/// Keep the OS lock until shutdown. Never unlink the sidecar while another
+/// process may have it open, or two processes could lock different files.
+fn claim_database(path: &std::path::Path) -> Result<Option<std::fs::File>> {
+    if path == std::path::Path::new(":memory:") {
+        return Ok(None);
+    }
+    let mut name = if path.try_exists()? {
+        path.canonicalize()?
+    } else {
+        path.to_owned()
+    }
+    .into_os_string();
+    name.push(".pulse.lock");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&name)
+        .with_context(|| format!("opening lock {name:?}"))?;
+    file.try_lock()
+        .with_context(|| format!("cannot lock {name:?}; another PulseETL process may be active"))?;
+    Ok(Some(file))
+}
+
+#[test]
+fn exclusive_until_owner_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let owner = claim_database(&path).unwrap();
+    std::fs::File::create(&path).unwrap();
+    assert!(claim_database(&path).is_err());
+    assert!(claim_database(&dir.path().join("other.db")).is_ok());
+    drop(owner);
+    assert!(claim_database(&path).is_ok());
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "pulse_etl=info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "pulse_etl=info".into()),
+        )
         .init();
     let cli = Cli::parse();
+    let _owner = claim_database(&cli.db)?;
     let db = Db::open(&cli.db).with_context(|| format!("opening database {}", cli.db.display()))?;
+
+    // With exclusive ownership, anything still 'running' belongs to a process that died; close those rows.
+    let stale = db.blocking(|d| d.fail_stale_runs()).await?;
+    if stale > 0 {
+        tracing::warn!("marked {stale} interrupted run(s) as failed");
+    }
 
     match cli.cmd {
         Cmd::Ingest(src) => {
@@ -203,7 +265,10 @@ async fn main() -> Result<()> {
                 r.rows_in,
                 r.rows_out,
                 r.rows_rejected,
-                r.message.as_deref().map(|m| format!("\n  {m}")).unwrap_or_default()
+                r.message
+                    .as_deref()
+                    .map(|m| format!("\n  {m}"))
+                    .unwrap_or_default()
             );
             if r.status == RunStatus::Failed {
                 std::process::exit(1);
@@ -213,7 +278,11 @@ async fn main() -> Result<()> {
             let pipeline = build_pipeline(&src, &db)?;
             serve(db, pipeline, &s, None).await?;
         }
-        Cmd::Run { serve: s, src, interval_secs } => {
+        Cmd::Run {
+            serve: s,
+            src,
+            interval_secs,
+        } => {
             let pipeline = build_pipeline(&src, &db)?;
             serve(db, pipeline, &s, Some(Duration::from_secs(interval_secs))).await?;
         }

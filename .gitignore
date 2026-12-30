@@ -2,3 +2,5 @@ target/
 *.db
 *.db-shm
 *.db-wal
+
+*.pulse.lock
